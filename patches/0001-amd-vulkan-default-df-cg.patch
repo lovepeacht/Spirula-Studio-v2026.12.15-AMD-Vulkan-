@@ -1,0 +1,45 @@
+﻿diff --git a/cmake/SsSlang.cmake b/cmake/SsSlang.cmake
+index c4c3140..6dd6d7f 100644
+--- a/cmake/SsSlang.cmake
++++ b/cmake/SsSlang.cmake
+@@ -4,12 +4,7 @@
+ # edge per blob, see src/backend/vulkan/shaders/SpirvShaders.cmake) and embedded into the
+ # binary. No Python is required for the Vulkan build.
+ 
+-set(SS_SLANG_VERSION "2026.12.0.1")
+-if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+-    # 2026.12.0.1 ships no macOS release assets; use the nearest release
+-    # that does (upstream publishes macos-aarch64/x86_64 for 2026.12.1).
+-    set(SS_SLANG_VERSION "2026.12.1")
+-endif()
++set(SS_SLANG_VERSION "2026.12.1")
+ set(SS_SLANGC "" CACHE FILEPATH
+     "slangc to use (empty = find in PATH, fetch on miss/mismatch)")
+ 
+diff --git a/src/sfm/map/Mapper.h b/src/sfm/map/Mapper.h
+index e990dbb..91b3e97 100644
+--- a/src/sfm/map/Mapper.h
++++ b/src/sfm/map/Mapper.h
+@@ -330,7 +330,7 @@ struct MapperOptions {
+     std::set<uint32_t> measured_focal_cameras;
+     std::string ba_loss = "huber";     // robust loss for mapping-time BA (D36)
+     // Linear solver for the reduced camera system; see BundleOptions::solver.
+-    std::string ba_solver = "auto";
++    std::string ba_solver = "cg";
+     double ba_loss_param = 2.0;        // Huber delta / Cauchy c, in extraction px
+     // Let BA move each camera's principal point off the image centre. Off, as
+     // in COLMAP: it is nearly the same parameter as a camera rotation, so on a
+@@ -350,11 +350,11 @@ struct MapperOptions {
+     // is an fp32 pair with a ~49-bit significand, which on hardware whose fp64
+     // rate is a small fraction of its fp32 rate -- every consumer card -- can be
+     // the faster way to the same answer.
+-    std::string ba_real = "double";
++    std::string ba_real = "df";
+     // Growth/merge-tree scalar: fp32 saved 25-35% mapping time but lost mean
+     // AUC@10 by 2.7/1.4 points on 379/896-image captures (src/sfm/README.md).
+     // fp64 reduces numerical variation; it does not make mapping deterministic.
+-    std::string ba_real_coarse = "double";
++    std::string ba_real_coarse = "df";
+     int device = -1;
+     // Canonical uuid:<hex>; every BA this mapper runs carries it. "" = shared
+     // precedence.

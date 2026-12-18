@@ -1,0 +1,193 @@
+#pragma once
+
+// ModelCache -- the segmentation checkpoints: which ones exist, whether one is
+// already on disk, and fetching it.
+//
+// The checkpoints are not ours; `spirula --licenses` prints their licences.
+// SAM 3 is not downloaded at all: its entries are the file the user chose
+// (app/OwnWeights.h), and a file chosen for any other takes its download's
+// place. Downloads run on a worker thread through the system `curl`,
+// resumable, into "<file>.part" so an interrupted fetch never looks like a
+// complete model.
+
+#include "app/gui/ProgressClock.h"
+#include "i18n/Message.h"
+
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace gui {
+
+// What a masking run segments with. Grounded: SAM with no text tower plus a
+// TextDetector for boxes; Subject: BiRefNet, no prompt; Classes: a Spirula
+// masks pack, whose prompt names classes and which takes no click.
+enum class MaskModelKind { Sam, Grounded, Subject, Classes };
+
+// One file of a TextDetector.
+struct ExtraFile {
+    const char* file;     // basename in the cache directory
+    const char* url;
+    const char* mirror;
+    uint64_t    bytes;
+};
+
+// A checkpoint the GUI can offer to fetch.
+struct ModelEntry {
+    const char* id;          // stable key used in the settings file
+    const char* file;        // basename in the cache directory
+    // What the user reads. Messages rather than literals: this is the screen
+    // where somebody decides which of six models to spend a 700 MB download
+    // on, so it is exactly the copy that has to be in their language.
+    const ::spirula::i18n::Msg* label;   // what the combo box shows
+    const ::spirula::i18n::Msg* blurb;   // one line under the combo box
+    uint64_t    bytes;       // expected download size, for the prompt
+    bool        text_prompts;// false = clicks/boxes only (SAM 2 has no text tower)
+    MaskModelKind kind = MaskModelKind::Sam;
+    const char* url = nullptr;       // null: sam3.cpp's repository + `file`
+    const char* mirror = nullptr;    // null: the project's mirror, under `file`
+    const char* sha256 = nullptr;
+    // Never downloaded: `id` names the file the user chose (app/OwnWeights.h).
+    bool own_weights = false;
+};
+
+// The order the combo lists them in; the default is GuiApp's, not index 0.
+const std::vector<ModelEntry>& model_catalog();
+const ModelEntry* find_model(const std::string& id);
+
+// Words for a checkpoint that has none: the detector finds boxes, the SAM
+// model cuts them out. Picked in a second combo.
+struct TextDetector {
+    const char* id;          // "gdino-tiny", what gdino::resolve_model takes
+    const ::spirula::i18n::Msg* label;
+    const ::spirula::i18n::Msg* blurb;
+    const ExtraFile* weights;
+    const ExtraFile* vocab;
+};
+const std::vector<TextDetector>& text_detectors();
+const TextDetector* find_detector(const std::string& id);
+// Clicks work but words do not: the entries a TextDetector is offered for.
+bool takes_detector(const ModelEntry& e);
+
+// The file chosen for a model, else where its download would live, whether or
+// not it is there yet; for own weights, the chosen file or empty.
+std::string model_path(const ModelEntry& e);
+std::string detector_path(const TextDetector& d);
+bool model_is_cached(const ModelEntry& e);
+bool detector_is_cached(const TextDetector& d);
+// The detector's own file, chosen or downloaded, without its vocabulary.
+bool detector_weights_ready(const TextDetector& d);
+
+// The detector `detector_id` names when `e` takes one, else null.
+const TextDetector* detector_for(const ModelEntry& e, const std::string& detector_id);
+// What is still to fetch for the pair.
+uint64_t missing_download_bytes(const ModelEntry& e, const TextDetector* d);
+
+// What a masking run is handed for a pick: empty paths until every file of it
+// is cached. `text` says whether the pick reads a text prompt at all.
+struct MaskModelFiles {
+    MaskModelKind kind = MaskModelKind::Sam;
+    bool          text = true;
+    std::string   model, detector;
+    bool empty() const { return model.empty(); }
+};
+MaskModelFiles cached_mask_model(const std::string& id, const std::string& detector_id);
+
+// The checkpoint and detector each quality level picks, lighter for the
+// faster ones; `quality` as SfmJob's (0 fast .. 3 maximum).
+struct MaskQualityPick { const char* model; const char* detector; };
+MaskQualityPick mask_models_for_quality(int quality);
+// Moves a pick that is still `from`'s to `to`'s. One chosen by hand stays.
+void follow_mask_quality(int from, int to, std::string& model_id, std::string& detector_id);
+
+// Is `path` a checkpoint of about `bytes` and not a half-finished download?
+// A truncated file that escaped the ".part" rename would fail deep inside a
+// weight loader, and a screen that called it ready would have lied.
+bool file_is_cached(const std::string& path, uint64_t bytes);
+
+// One file a run needs on disk before it can start.
+struct PendingDownload {
+    std::string url, dest;
+    uint64_t bytes = 0;          // for the progress readout; 0: unknown
+    std::string mirror;          // tried when `url` fails; empty: none
+    std::string sha256;          // lowercase hex the file must match; empty: unchecked
+    // Not a file at a URL but a child that builds the model (`spirula
+    // geometry --install`), its progress read off geometry::log_install_progress.
+    std::vector<std::string> command;
+};
+
+// A single background download. One at a time is enough for the GUI, so this
+// is a plain object the screen owns rather than a queue.
+//
+// Nothing here is model-specific -- the CJK font fetch (src/app/gui/Fonts.h)
+// is the same job with a different URL -- so the generic form is what the
+// class takes and start(const ModelEntry&) is the convenience overload.
+class FileDownload {
+public:
+    enum class State { Idle, Running, Done, Failed, Cancelled };
+
+    ~FileDownload();
+
+    void start(const PendingDownload& d);
+    // The first file of the pair that is not on disk yet, false if none is;
+    // the caller starts the next one when this is Done.
+    bool start(const ModelEntry& e, const TextDetector* d = nullptr);
+    void cancel();
+
+    State state() const { return _state.load(); }
+    // 0..1, or -1 when the server did not send a length.
+    float progress() const { return _progress.load(); }
+    // The bar's clock, brought up to date from progress(). UI thread.
+    const ProgressClock& clock();
+    std::string status();          // "412 MB of 707 MB", or the error
+    std::string path();            // valid when Done
+    std::vector<std::string> drain_log();
+
+private:
+    void run(std::vector<std::string> urls, std::string dest, uint64_t expected_bytes, std::string sha256);
+    void run_command(std::vector<std::string> argv);
+    int fetch(const std::string& url, const std::string& part, uint64_t expected_bytes);
+    void log(const std::string& line);
+
+    std::thread _worker;
+    std::atomic<State> _state{State::Idle};
+    std::atomic<bool>  _cancel{false};
+    std::atomic<float> _progress{-1.0f};
+    ProgressClock _clock;
+    std::mutex _mu;
+    std::string _status, _path;
+    std::vector<std::string> _log;
+};
+
+// The name this used to have, kept because the download it manages is still
+// almost always a model.
+using ModelDownload = FileDownload;
+
+
+// Several of them, fetched one at a time: a checkpoint that comes in two
+// parts, or a front end whose detector and matcher are separate artifacts.
+class DownloadQueue {
+public:
+    // Replaces what was pending. Ignored while a file is in flight.
+    void start(std::vector<PendingDownload> files);
+    // Starts the next file once the last one is done; call it every frame.
+    void pump();
+    void cancel();
+
+    bool running() const { return _dl.state() == FileDownload::State::Running; }
+    // Files still waiting behind the one in flight.
+    bool pending() const { return !_rest.empty(); }
+    // The file in flight, or the last one -- what the progress bar reads.
+    FileDownload& current() { return _dl; }
+
+private:
+    FileDownload _dl;
+    std::vector<PendingDownload> _rest;
+};
+
+// Human-readable size, for a prompt: "707 MB", "1.8 GB".
+std::string human_bytes(uint64_t b);
+
+}  // namespace gui
